@@ -1,0 +1,77 @@
+import torch
+import pytest
+from nnsmith.stateful import StatefulGraph, Value, ValueType
+from nnsmith.stateful_torch import materialize, materialize_fx
+
+
+@pytest.mark.parametrize('dtype,overload,values,expected', [
+    ('int', 'int', [3, 1, 2], [1, 2, 3]),
+    ('float', 'float', [3.5, 1.5, 2.5], [1.5, 2.5, 3.5]),
+    ('bool', 'bool', [True, False, True], [False, True, True]),
+])
+def test_scalar_list_mutation_is_observed_by_graph_output(dtype, overload, values, expected):
+    g = StatefulGraph(); scalar = ValueType('scalar', dtype)
+    for i in range(3):g.add_input('x'+str(i), scalar)
+    g.append('prim.ListConstruct', tuple(g.inputs),
+             (Value('xs', ValueType('list', elements=(scalar,)*3), ('list',), 'list'),))
+    g.append('aten.sort.'+overload, ('xs',), (),
+             attributes={'bindings': {'self': {'input': 0}, 'reverse': {'literal': False}}}, writes=('list',))
+    fn = materialize(g, ('xs',))
+    assert fn(*values) == (expected,)
+    assert fn(*values) == (expected,)
+    fx = materialize_fx(g, ('xs',))
+    assert fx(*values) == (expected,)
+    assert torch.compile(fx, backend='eager', fullgraph=True)(*values) == (expected,)
+
+
+def test_tensor_list_sort_preserves_tensor_identity():
+    g = StatefulGraph(); tensor = ValueType('tensor', 'int64', ())
+    for i in range(3):g.add_input('x'+str(i), tensor, ('s'+str(i),))
+    g.append('prim.ListConstruct', tuple(g.inputs),
+             (Value('xs', ValueType('list', elements=(tensor,)*3), ('list','s0','s1','s2'), 'list'),))
+    g.append('aten.sort.Tensor', ('xs',), (),
+             attributes={'bindings': {'self': {'input': 0}}}, writes=('list',))
+    xs = [torch.tensor(i) for i in (3, 1, 2)]
+    result = materialize(g, ('xs',))(*xs)[0]
+    assert [x.item() for x in result] == [1, 2, 3]
+    assert [x.data_ptr() for x in result] == [xs[i].data_ptr() for i in (1,2,0)]
+    fx_result = materialize_fx(g, ('xs',))(*xs)[0]
+    assert [x.data_ptr() for x in fx_result] == [xs[i].data_ptr() for i in (1,2,0)]
+
+
+@pytest.mark.parametrize('target,arity,extra', [
+    ('aten._native_batch_norm_legit.default', 3, {'training': True}),
+    ('aten._batch_norm_with_update.default', 4, {}),
+])
+def test_batch_norm_running_state_matches_native(target, arity, extra):
+    g = StatefulGraph(); t = ValueType('tensor', 'float32')
+    for name in ('x', 'mean', 'variance', 'weight', 'bias'):g.add_input(name, t, (name,))
+    bindings = {'input': {'input': 0}, 'running_mean': {'input': 1},
+                'running_var': {'input': 2}, 'weight': {'input': 3},
+                'bias': {'input': 4}, 'momentum': {'literal': 0.1},
+                'eps': {'literal': 1e-5}}
+    bindings.update({k: {'literal': v} for k,v in extra.items()})
+    g.append(target, ('x','mean','variance','weight','bias'),
+             tuple(Value('y'+str(i), t, ('result'+str(i),)) for i in range(arity)),
+             attributes={'bindings': bindings}, writes=('mean','variance'))
+    fn = materialize(g, ('y0','mean','variance'))
+    x = torch.arange(24,dtype=torch.float32).reshape(2,3,4)
+    mean, variance = torch.zeros(3), torch.ones(3)
+    expected_mean, expected_var = mean.clone(), variance.clone()
+    op = getattr(getattr(torch.ops.aten,target.split('.')[1]),'default')
+    expected = op(x, torch.ones(3), torch.zeros(3), expected_mean, expected_var, **extra, momentum=0.1, eps=1e-5)
+    actual = fn(x,mean,variance,torch.ones(3),torch.zeros(3))
+    for a,b in zip(actual,(expected[0],expected_mean,expected_var)):torch.testing.assert_close(a,b)
+    assert actual[1].data_ptr()==mean.data_ptr()
+    fx = materialize_fx(g, ('y0','mean','variance'))
+    compiled = torch.compile(fx, backend='eager', fullgraph=True)
+    actual = compiled(x, torch.zeros(3), torch.ones(3), torch.ones(3), torch.zeros(3))
+    for a,b in zip(actual,(expected[0],expected_mean,expected_var)):torch.testing.assert_close(a,b)
+
+
+def test_missing_mutation_dependency_is_rejected():
+    g=StatefulGraph(); scalar=ValueType('scalar','int')
+    g.add_input('xs',ValueType('list',elements=(scalar,)),('list',))
+    g.append('aten.sort.int',('xs',),(),attributes={'bindings':{'self':{'input':0}}})
+    with pytest.raises(ValueError,match='container alias'):
+        materialize(g,('xs',))
