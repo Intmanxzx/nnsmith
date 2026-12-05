@@ -94,12 +94,13 @@ def materialize(graph, outputs, *, _fx_validation=False):
                                 if not source.aliases:
                                     raise ValueError('mutable tensor requires a storage alias')
                                 required_writes.update(source.aliases)
-                elif set(binding) == {'shape_of'}:
-                    pos = binding['shape_of']
+                elif set(binding) in ({'shape_of'}, {'stride_of'}):
+                    key = next(iter(binding))
+                    pos = binding[key]
                     if (type(pos) is not int or not 0 <= pos < len(inputs)
                             or graph.values[node.inputs[pos]].type.kind != 'tensor' or str(arg.type) != 'List[int]'):
                         raise ValueError('invalid tensor shape binding')
-                    size = ir.create('aten::size', [inputs[pos]], 1)
+                    size = ir.create('aten::size' if key == 'shape_of' else 'aten::stride', [inputs[pos]], 1)
                     ir.appendNode(size)
                     arguments.append(size.output().setType(torch._C.ListType.ofInts()))
                 elif set(binding) == {'size_of', 'axis'}:
@@ -191,6 +192,8 @@ def materialize_fx(graph, outputs):
                 value = ir.call_method('size', (values[node.inputs[binding['size_of']]], binding['axis']))
             elif 'shape_of' in binding:
                 value = ir.call_method('size', (values[node.inputs[binding['shape_of']]],))
+            elif 'stride_of' in binding:
+                value = ir.call_method('stride', (values[node.inputs[binding['stride_of']]],))
             else:
                 value = binding['literal']
             if arg.kwarg_only:
