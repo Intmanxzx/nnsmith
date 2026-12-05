@@ -15,6 +15,7 @@ class ValueType:
     shape: Tuple[Any, ...] = ()
     elements: Tuple['ValueType', ...] = ()
     layout: str = 'strided'
+    element_type: Optional['ValueType'] = None
 
     def __post_init__(self):
         if self.kind not in {'tensor', 'scalar', 'list', 'tuple', 'none'}:
@@ -25,6 +26,8 @@ class ValueType:
             raise ValueError('only tensors have dimensions')
         if self.kind not in {'list', 'tuple'} and self.elements:
             raise ValueError('only containers have element types')
+        if self.element_type is not None and self.kind != 'list':
+            raise ValueError('only lists have a declared element type')
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,59 @@ class StatefulGraph:
     def observable_effects(self):
         return tuple(sorted((alias, version) for alias, version in self._versions.items() if version))
 
+    def extend(self, fragment, prefix, bindings=None):
+        """Compose a typed fragment, recomputing all cross-fragment effects.
+
+        bindings maps fragment inputs to existing values. Exact value types
+        are necessary but not sufficient for numerical domain legality; the
+        dialect must still enforce its operation-specific preconditions.
+        Build on a copy so rejected insertion cannot partially mutate self.
+        """
+        import copy
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError('nonempty fragment prefix required')
+        bindings = dict(bindings or {})
+        if set(bindings) - set(fragment.inputs):
+            raise ValueError('only fragment inputs can be bound')
+        pending = copy.deepcopy(self)
+        names, aliases = {}, {}
+        for source, destination in bindings.items():
+            if destination not in pending.values:
+                raise ValueError('undefined composition binding')
+            a, b = fragment.values[source], pending.values[destination]
+            if a.type != b.type:
+                raise ValueError('composition type mismatch')
+            if len(a.aliases) != len(b.aliases):
+                raise ValueError('composition alias topology mismatch')
+            if (a.container_alias is None) != (b.container_alias is None):
+                raise ValueError('composition container topology mismatch')
+            for old, new in zip(a.aliases, b.aliases):
+                if old in aliases and aliases[old] != new:
+                    raise ValueError('conflicting shared-storage binding')
+                aliases[old] = new
+            names[source] = destination
+        for value in fragment.values.values():
+            for alias in value.aliases:
+                aliases.setdefault(alias, prefix + alias)
+            names.setdefault(value.name, prefix + value.name)
+
+        def renamed(value):
+            return Value(names[value.name], value.type,
+                         tuple(aliases[a] for a in value.aliases),
+                         aliases[value.container_alias] if value.container_alias else None)
+
+        for name in fragment.inputs:
+            if name not in bindings:
+                pending._add_value(renamed(fragment.values[name]))
+                pending.inputs.append(names[name])
+        for node in fragment.nodes:
+            pending.append(node.target, tuple(names[n] for n in node.inputs),
+                           tuple(renamed(fragment.values[n]) for n in node.outputs),
+                           attributes=copy.deepcopy(node.attributes),
+                           writes=tuple(aliases[e.alias] for e in node.effects))
+        self.__dict__.update(pending.__dict__)
+        return names
+
     def to_dict(self):
         return {'version': 1, 'inputs': list(self.inputs),
                 'values': [asdict(value) for value in self.values.values()],
@@ -138,7 +194,8 @@ class StatefulGraph:
             raise ValueError('unsupported stateful graph encoding')
         def parse_type(raw):
             return ValueType(raw['kind'], raw['dtype'], tuple(raw['shape']),
-                             tuple(parse_type(t) for t in raw['elements']), raw['layout'])
+                             tuple(parse_type(t) for t in raw['elements']), raw['layout'],
+                             parse_type(raw['element_type']) if raw.get('element_type') else None)
         values = {}
         for raw in data['values']:
             value = Value(raw['name'], parse_type(raw['type']), tuple(raw['aliases']), raw['container_alias'])
@@ -154,7 +211,7 @@ class StatefulGraph:
                                 [values[name] for name in raw['outputs']],
                                 attributes=raw['attributes'],
                                 writes=[effect['alias'] for effect in raw['effects']])
-            if node.dependencies != tuple(raw['dependencies']) or [asdict(e) for e in node.effects] != raw['effects']:
+            if node.dependencies != tuple(raw['dependencies']) or [asdict(e) for e in node.effects] != list(raw['effects']):
                 raise ValueError('serialized state dependencies differ from graph')
         if set(values) != set(graph.values):
             raise ValueError('unbound encoded graph values')

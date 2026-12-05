@@ -5,7 +5,7 @@ remain inside the graph so mutating ATen list operators observe the same object.
 """
 
 
-def materialize(graph, outputs):
+def materialize(graph, outputs, *, _fx_validation=False):
     import torch
 
     def value_type(spec):
@@ -15,9 +15,14 @@ def materialize(graph, outputs):
             return {'int': torch._C.IntType, 'float': torch._C.FloatType,
                     'bool': torch._C.BoolType, 'complex': torch._C.ComplexType}[spec.dtype].get()
         if spec.kind == 'list':
-            if not spec.elements or any(t != spec.elements[0] for t in spec.elements):
+            if not spec.elements and spec.element_type is None:
                 raise ValueError('Torch lists require a declared homogeneous element type')
-            return torch._C.ListType(value_type(spec.elements[0]))
+            element = value_type(spec.element_type or spec.elements[0])
+            if any(value_type(t) != element for t in spec.elements):
+                raise ValueError('Torch lists require a declared homogeneous element type')
+            # Tensor list elements may have different shapes/dtypes while all
+            # sharing the same TorchScript Tensor element type (cat/split).
+            return torch._C.ListType(element)
         if spec.kind == 'tuple':
             return torch._C.TupleType([value_type(t) for t in spec.elements])
         return torch._C.NoneType.get()
@@ -30,6 +35,20 @@ def materialize(graph, outputs):
         if any(dep >= index for dep in node.dependencies):
             raise ValueError('invalid effect order')
         inputs = [values[name] for name in node.inputs]
+        if node.target == 'aten.einsum.sublist':
+            from nnsmith.einsum_sublist import validate, lower_jit
+            sublists, output = validate(node)
+            if any(graph.values[n].type.kind != 'tensor' for n in node.inputs):
+                raise ValueError('einsum operands must be tensors')
+            for name, labels in zip(node.inputs, sublists):
+                if len(graph.values[name].type.shape) != len(labels):
+                    raise ValueError('einsum sublist rank mismatch')
+            result_spec = graph.values[node.outputs[0]].type
+            if result_spec.kind != 'tensor' or len(result_spec.shape) != len(output):
+                raise ValueError('einsum result rank mismatch')
+            lowered = lower_jit(ir, inputs, sublists, output)
+            values[node.outputs[0]] = lowered.output()
+            continue
         if node.target == 'prim.ListConstruct':
             if len(node.outputs) != 1 or node.attributes or node.effects:
                 raise ValueError('invalid list construction')
@@ -41,8 +60,13 @@ def materialize(graph, outputs):
             op = getattr(getattr(torch.ops.aten, tokens[1]), tokens[2])
             schema = op._schema
             bound = node.attributes.get('bindings')
-            if not isinstance(bound, dict) or set(node.attributes) != {'bindings'}:
+            if not isinstance(bound, dict) or set(node.attributes) - {'bindings', 'budget_preflight'}:
                 raise ValueError('ATen nodes require explicit schema bindings')
+            preflight = node.attributes.get('budget_preflight')
+            if preflight is not None and (not isinstance(preflight, dict) or
+                    preflight.get('status') not in {'checked', 'unavailable', 'not_requested'} or
+                    set(preflight) - {'status', 'reason'}):
+                raise ValueError('invalid non-executable budget preflight metadata')
             arguments = []
             required_writes = set()
             schema_aliases = {}
@@ -90,13 +114,20 @@ def materialize(graph, outputs):
         ir.appendNode(lowered)
         for name, value in zip(node.outputs, lowered.outputs()):
             values[name] = value.setType(value_type(graph.values[name].type))
-        if node.target != 'prim.ListConstruct' and str(lowered.schema()) != str(schema):
+        if not _fx_validation and node.target != 'prim.ListConstruct' and str(lowered.schema()) != str(schema):
             raise ValueError('resolved overload differs from requested target: ' + node.target)
     result = ir.create('prim::TupleConstruct', [values[name] for name in outputs], 1)
     result.output().setType(torch._C.TupleType([values[name].type() for name in outputs]))
     ir.appendNode(result)
     ir.registerOutput(result.output())
     ir.lint()
+    if _fx_validation:
+        # FX binds an OpOverload directly. JIT instead resolves packets from
+        # input types, which can choose .float instead of .Scalar and cannot
+        # distinguish overloads differing only in return type. Do not require
+        # JIT overload selection for an FX graph; effect/binding validation
+        # above remains mandatory.
+        return ir
     return torch._C._create_function_from_graph('nnsmith_stateful', ir)
 
 
@@ -108,10 +139,21 @@ def materialize_fx(graph, outputs):
     the temporary boxed list and silently discard the intended state update.
     """
     import torch
-    materialize(graph, outputs)
+    materialize(graph, outputs, _fx_validation=True)
     ir = torch.fx.Graph()
     values = {name: ir.placeholder(name) for name in graph.inputs}
     for node in graph.nodes:
+        if node.target == 'aten.einsum.sublist':
+            from nnsmith.einsum_sublist import validate
+            sublists, output = validate(node)
+            arguments = []
+            for name, labels in zip(node.inputs, sublists):
+                arguments.extend((values[name], labels))
+            arguments.append(output)
+            # The public variadic frontend is Dynamo traceable. JIT above
+            # independently validates the exact registered sublist overload.
+            values[node.outputs[0]] = ir.call_function(torch.einsum, tuple(arguments))
+            continue
         if node.target == 'prim.ListConstruct':
             value = ir.call_function(list, (tuple(values[name] for name in node.inputs),))
             values[node.outputs[0]] = value
