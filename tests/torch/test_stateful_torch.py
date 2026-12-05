@@ -137,3 +137,22 @@ def test_affine_extent_drives_arange_after_serialization(lower, step):
     for n in (3,7):
         y, = fn(torch.zeros(n))
         torch.testing.assert_close(y, torch.arange(2, 2+n*step, step, dtype=torch.float32))
+
+
+@pytest.mark.parametrize('lower',[materialize,materialize_fx])
+def test_serialized_runtime_extent_predicate_changes_sort_direction(lower):
+    import json
+    g = StatefulGraph(); scalar = ValueType('scalar','int')
+    g.add_input('xs',ValueType('list',elements=(scalar,)*3),('list',))
+    # Declare the mutable input's container identity separately from storage.
+    g.values['xs'] = Value('xs',g.values['xs'].type,('list',),'list')
+    g.add_input('x',ValueType('tensor','uint8',(3,)),('x_storage',))
+    g.append('aten.sort.int',('xs','x'),(),attributes={'bindings':{'self':{'input':0},
+        'reverse':{'size_of':1,'axis':0,'greater_than':3}}},writes=('list',))
+    fn = lower(StatefulGraph.from_dict(json.loads(json.dumps(g.to_dict()))),('xs',))
+    for n in (2,3,4):
+        original = [4,9,1]
+        result, = fn(original,torch.zeros(n,dtype=torch.uint8))
+        assert result == ([9,4,1] if n>3 else [1,4,9])
+        if lower is materialize_fx:
+            assert result is original
