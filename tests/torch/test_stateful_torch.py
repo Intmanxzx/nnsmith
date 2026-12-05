@@ -105,3 +105,19 @@ def test_runtime_extent_roundtrip_reads_current_tensor_and_preserves_view(lower)
 def test_invalid_runtime_extent_is_rejected_before_execution(binding):
     with pytest.raises(ValueError, match='invalid'):
         materialize_fx(_runtime_length_graph(binding), ('y',))
+
+
+@pytest.mark.parametrize('lower', [materialize, materialize_fx])
+def test_factory_shape_binding_survives_json_and_reads_runtime_tensor(lower):
+    import json
+    g = StatefulGraph()
+    tensor = ValueType('tensor', 'float32', (2, 3))
+    g.add_input('carrier', tensor, ('input',))
+    g.append('aten.zeros.default', ('carrier',), (Value('y', tensor, ('output',)),),
+             attributes={'bindings': {'size': {'shape_of': 0}, 'dtype': {'literal': 6}}})
+    fn = lower(StatefulGraph.from_dict(json.loads(json.dumps(g.to_dict()))), ('y',))
+    for shape in ((2, 3), (7, 4)):
+        carrier = torch.ones(shape)
+        y, = fn(carrier)
+        torch.testing.assert_close(y, torch.zeros_like(carrier))
+        assert y.untyped_storage()._cdata != carrier.untyped_storage()._cdata
