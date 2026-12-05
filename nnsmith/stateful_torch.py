@@ -103,17 +103,29 @@ def materialize(graph, outputs, *, _fx_validation=False):
                     size = ir.create('aten::size' if key == 'shape_of' else 'aten::stride', [inputs[pos]], 1)
                     ir.appendNode(size)
                     arguments.append(size.output().setType(torch._C.ListType.ofInts()))
-                elif set(binding) == {'size_of', 'axis'}:
+                elif set(binding) in ({'size_of', 'axis'}, {'size_of', 'axis', 'scale', 'offset'}):
                     position, axis = binding['size_of'], binding['axis']
                     if type(position) is not int or not 0 <= position < len(inputs):
                         raise ValueError('invalid size source')
                     spec = graph.values[node.inputs[position]].type
-                    if (str(arg.type) != 'int' or spec.kind != 'tensor' or type(axis) is not int
+                    if (str(arg.type) not in {'int','number'} or spec.kind != 'tensor' or type(axis) is not int
                             or not 0 <= axis < len(spec.shape)):
                         raise ValueError('invalid tensor axis or schema type for size binding')
                     size = ir.create('aten::size', [inputs[position], ir.insertConstant(axis)], 1)
                     ir.appendNode(size)
-                    arguments.append(size.output().setType(torch._C.IntType.get()))
+                    extent = size.output().setType(torch._C.IntType.get())
+                    if 'scale' in binding:
+                        import math
+                        for key, operation in [('scale', 'mul'), ('offset', 'add')]:
+                            n = binding[key]
+                            if (type(n) not in (int, float) or (type(n) is float and
+                                    (not math.isfinite(n) or str(arg.type) == 'int'))):
+                                raise ValueError('invalid affine extent coefficient')
+                            calc = ir.create('aten::' + operation, [extent, ir.insertConstant(n)], 1)
+                            ir.appendNode(calc)
+                            floating = type(n) is float or extent.type() == torch._C.FloatType.get()
+                            extent = calc.output().setType(torch._C.FloatType.get() if floating else torch._C.IntType.get())
+                    arguments.append(extent)
                 elif set(binding) == {'literal'}:
                     arguments.append(ir.insertConstant(binding['literal']))
                 else:
@@ -190,6 +202,10 @@ def materialize_fx(graph, outputs):
                 value = values[node.inputs[binding['input']]]
             elif 'size_of' in binding:
                 value = ir.call_method('size', (values[node.inputs[binding['size_of']]], binding['axis']))
+                if 'scale' in binding:
+                    import operator
+                    value = ir.call_function(operator.mul, (value, binding['scale']))
+                    value = ir.call_function(operator.add, (value, binding['offset']))
             elif 'shape_of' in binding:
                 value = ir.call_method('size', (values[node.inputs[binding['shape_of']]],))
             elif 'stride_of' in binding:

@@ -121,3 +121,19 @@ def test_factory_shape_binding_survives_json_and_reads_runtime_tensor(lower):
         y, = fn(carrier)
         torch.testing.assert_close(y, torch.zeros_like(carrier))
         assert y.untyped_storage()._cdata != carrier.untyped_storage()._cdata
+
+
+@pytest.mark.parametrize('lower', [materialize, materialize_fx])
+@pytest.mark.parametrize('step', [-2, .5, -.5])
+def test_affine_extent_drives_arange_after_serialization(lower, step):
+    import json
+    g = StatefulGraph()
+    t = ValueType('tensor','float32',(4,))
+    g.add_input('x', t, ('carrier',))
+    g.append('aten.arange.start_step', ('x',), (Value('y', t, ('result',)),),
+             attributes={'bindings': {'start': {'literal': 2}, 'step': {'literal': step},
+                  'dtype': {'literal': 6}, 'end': {'size_of': 0, 'axis': 0, 'scale': step, 'offset': 2}}})
+    fn = lower(StatefulGraph.from_dict(json.loads(json.dumps(g.to_dict()))), ('y',))
+    for n in (3,7):
+        y, = fn(torch.zeros(n))
+        torch.testing.assert_close(y, torch.arange(2, 2+n*step, step, dtype=torch.float32))
