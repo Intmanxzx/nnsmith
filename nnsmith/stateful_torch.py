@@ -94,6 +94,17 @@ def materialize(graph, outputs, *, _fx_validation=False):
                                 if not source.aliases:
                                     raise ValueError('mutable tensor requires a storage alias')
                                 required_writes.update(source.aliases)
+                elif set(binding) == {'size_of', 'axis'}:
+                    position, axis = binding['size_of'], binding['axis']
+                    if type(position) is not int or not 0 <= position < len(inputs):
+                        raise ValueError('invalid size source')
+                    spec = graph.values[node.inputs[position]].type
+                    if (str(arg.type) != 'int' or spec.kind != 'tensor' or type(axis) is not int
+                            or not 0 <= axis < len(spec.shape)):
+                        raise ValueError('invalid tensor axis or schema type for size binding')
+                    size = ir.create('aten::size', [inputs[position], ir.insertConstant(axis)], 1)
+                    ir.appendNode(size)
+                    arguments.append(size.output().setType(torch._C.IntType.get()))
                 elif set(binding) == {'literal'}:
                     arguments.append(ir.insertConstant(binding['literal']))
                 else:
@@ -168,6 +179,8 @@ def materialize_fx(graph, outputs):
                 value = arg.default_value
             elif 'input' in binding:
                 value = values[node.inputs[binding['input']]]
+            elif 'size_of' in binding:
+                value = ir.call_method('size', (values[node.inputs[binding['size_of']]], binding['axis']))
             else:
                 value = binding['literal']
             if arg.kwarg_only:
