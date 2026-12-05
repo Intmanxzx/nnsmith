@@ -75,3 +75,33 @@ def test_missing_mutation_dependency_is_rejected():
     g.append('aten.sort.int',('xs',),(),attributes={'bindings':{'self':{'input':0}}})
     with pytest.raises(ValueError,match='container alias'):
         materialize(g,('xs',))
+
+
+def _runtime_length_graph(binding):
+    g = StatefulGraph()
+    t = ValueType('tensor', 'float32', (4, 3))
+    g.add_input('x', t, ('storage',))
+    g.append('aten.narrow.default', ('x',), (Value('y', t, ('storage',)),),
+             attributes={'bindings': {'self': {'input': 0}, 'dim': {'literal': 0},
+                                      'start': {'literal': 0}, 'length': binding}})
+    return g
+
+
+@pytest.mark.parametrize('lower', [materialize, materialize_fx])
+def test_runtime_extent_roundtrip_reads_current_tensor_and_preserves_view(lower):
+    import json
+    g = _runtime_length_graph({'size_of': 0, 'axis': 0})
+    rebuilt = StatefulGraph.from_dict(json.loads(json.dumps(g.to_dict())))
+    fn = lower(rebuilt, ('y',))
+    for rows in (2, 7):
+        x = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3)
+        y, = fn(x)
+        torch.testing.assert_close(y, x)
+        assert y.untyped_storage()._cdata == x.untyped_storage()._cdata
+
+
+@pytest.mark.parametrize('binding', [{'size_of': 1, 'axis': 0}, {'size_of': False, 'axis': 0},
+                                     {'size_of': 0, 'axis': 2}, {'size_of': 0, 'axis': True}])
+def test_invalid_runtime_extent_is_rejected_before_execution(binding):
+    with pytest.raises(ValueError, match='invalid'):
+        materialize_fx(_runtime_length_graph(binding), ('y',))
